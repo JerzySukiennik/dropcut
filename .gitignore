@@ -1,0 +1,17 @@
+.venv/
+venv/
+.env
+studio.env
+Niepotrzebne/
+jobs/
+bin/
+__pycache__/
+*.pyc
+.DS_Store
+*.mp4
+*.mov
+*.wav
+*.log
+engine/fonts/NotoColorEmoji.ttf
+node_modules/
+.wrangler/

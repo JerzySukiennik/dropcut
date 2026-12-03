@@ -1,0 +1,10 @@
+anthropic>=2.16
+numpy
+scipy
+opencv-python-headless
+pillow
+pillow-heif
+starlette
+uvicorn
+websockets
+yt-dlp[default]
