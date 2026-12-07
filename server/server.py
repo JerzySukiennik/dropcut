@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from starlette.applications import Starlette
 from starlette.responses import FileResponse, JSONResponse, Response
@@ -42,6 +42,8 @@ HPQ = host.WINDOWS and (STATION / 'runner.ps1').exists()
 RAM = int(os.environ.get('DROPCUT_RAM', '1300'))
 HIDE = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CHUNK, WINDOW, ACK = 256 << 10, 4 << 20, 256 << 10
+PUSH_HOSTS = ('fcm.googleapis.com', '.push.apple.com', '.push.services.mozilla.com', '.notify.windows.com')
+PUSH_SITE = 'https://dropcut.gzowo.fun'
 
 ENSURE = r"""
 $root = Join-Path $env:USERPROFILE 'stacja'
@@ -57,7 +59,7 @@ if (-not $alive) {
 queue = asyncio.Queue()
 running = {'id': None, 'proc': None, 'hp': None}
 codes = {}
-fails = []
+lock = {'strikes': 0, 'until': 0.0}
 
 
 def load(p):
@@ -71,6 +73,8 @@ def save(p, data):
     p = Path(p)
     tmp = p.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, indent=1), encoding='utf-8')
+    if p == STATE and not host.WINDOWS:
+        tmp.chmod(0o600)
     tmp.replace(p)
 
 
@@ -83,12 +87,62 @@ def token():
         st['token'] = secrets.token_urlsafe(24)
         STATE.parent.mkdir(parents=True, exist_ok=True)
         save(STATE, st)
-        if not host.WINDOWS:
-            STATE.chmod(0o600)
     return st['token']
 
 
+def vapid():
+    try:
+        import pywebpush
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError:
+        return None
+    st = load(STATE) or {}
+    if not st.get('vapid'):
+        key = ec.generate_private_key(ec.SECP256R1())
+        point = key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        pack = lambda b: base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+        st['vapid'] = {'private': pack(key.private_numbers().private_value.to_bytes(32, 'big')), 'public': pack(point)}
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        save(STATE, st)
+    return st['vapid']
+
+
 TOKEN = token()
+PIN = os.environ.get('DROPCUT_PIN', '').strip()
+VAPID = vapid()
+
+
+def same(a, b):
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
+def subs():
+    return (load(STATE) or {}).get('subs', [])
+
+
+def keep_subs(items):
+    st = load(STATE) or {}
+    st['subs'] = items[-12:]
+    save(STATE, st)
+
+
+def push_send(payload):
+    from pywebpush import WebPushException, webpush
+    gone = []
+    for s in subs():
+        try:
+            webpush(subscription_info=s, data=json.dumps(payload), vapid_private_key=VAPID['private'],
+                    vapid_claims={'sub': PUSH_SITE}, ttl=86400, headers={'Urgency': 'high'}, timeout=15)
+        except WebPushException as e:
+            code = e.response.status_code if e.response is not None else 0
+            print(f'push: {code} {str(e)[:160]}', flush=True)
+            if code in (404, 410):
+                gone.append(s['endpoint'])
+        except Exception as e:
+            print(f'push: {type(e).__name__} {str(e)[:160]}', flush=True)
+    if gone:
+        keep_subs([s for s in subs() if s['endpoint'] not in gone])
 
 
 def slug(s, n=28):
@@ -194,14 +248,25 @@ def hp_stop(name):
             subprocess.run(['taskkill', '/T', '/F', '/PID', n], capture_output=True, creationflags=HIDE)
 
 
-async def run_hp(d):
-    name = f"{time.strftime('%Y%m%d-%H%M%S')}-dropcut-{d.name}"
-    python = Path(sys.executable).with_name('python.exe')
-    lines = ['@echo off', f'rem ram={RAM}', 'set PYTHONUTF8=1', f'set DROPCUT_THREADS={host.THREADS}', f'cd /d "{ENGINE}"',
-             f'"{python}" dropcut.py run --job {d.name}']
-    for folder in ('kolejka', 'logi'):
-        (STATION / folder).mkdir(parents=True, exist_ok=True)
-    (STATION / 'kolejka' / f'{name}.cmd').write_bytes(('\r\n'.join(lines) + '\r\n').encode('cp1250', 'replace'))
+def hp_find(jid):
+    mine = re.compile(r'\d{8}-\d{6}-dropcut-' + re.escape(jid) + r'\.cmd')
+    for folder in ('teraz', 'kolejka'):
+        box = STATION / folder
+        for p in (sorted(box.iterdir()) if box.is_dir() else []):
+            if mine.fullmatch(p.name):
+                return p.stem
+    return None
+
+
+async def run_hp(d, name):
+    if name is None:
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-dropcut-{d.name}"
+        python = Path(sys.executable).with_name('python.exe')
+        lines = ['@echo off', f'rem ram={RAM}', 'set PYTHONUTF8=1', f'set DROPCUT_THREADS={host.THREADS}', f'cd /d "{ENGINE}"',
+                 f'"{python}" dropcut.py run --job {d.name}']
+        for folder in ('kolejka', 'logi'):
+            (STATION / folder).mkdir(parents=True, exist_ok=True)
+        (STATION / 'kolejka' / f'{name}.cmd').write_bytes(('\r\n'.join(lines) + '\r\n').encode('cp1250', 'replace'))
     running.update(id=d.name, hp=name)
     done = STATION / 'logi' / f'{name}.exit'
     n = 0
@@ -233,9 +298,11 @@ async def run(task):
     d = job_dir(task['id'])
     if d is None:
         return
-    set_status(d, state='queued' if HPQ else 'running', stage='queued' if HPQ else 'start', progress=0.0, error='', task=task)
+    taken = hp_find(d.name) if HPQ else None
+    if taken is None:
+        set_status(d, state='queued' if HPQ else 'running', stage='queued' if HPQ else 'start', progress=0.0, error='', task=task)
     try:
-        code, tail = await (run_hp(d) if HPQ else run_local(d))
+        code, tail = await (run_hp(d, taken) if HPQ else run_local(d))
     finally:
         running.update(id=None, proc=None, hp=None)
     if not d.is_dir():
@@ -246,6 +313,11 @@ async def run(task):
     if st.get('state') == 'done':
         set_status(d, task=None)
         prune()
+    if VAPID and subs():
+        info = describe(d)
+        note = {'title': 'Film gotowy' if info['state'] == 'done' else 'Film się nie udał',
+                'body': info['title'] or info['prompt'][:120] or 'Film z Twoich materiałów', 'job': d.name}
+        await asyncio.to_thread(push_send, note)
 
 
 async def worker():
@@ -278,7 +350,7 @@ async def startup():
 
 
 def authed(request):
-    return hmac.compare_digest(request.cookies.get(COOKIE, ''), TOKEN)
+    return same(request.cookies.get(COOKIE, ''), TOKEN)
 
 
 def guard(fn):
@@ -299,22 +371,26 @@ def welcome(request):
 async def pair(request):
     if authed(request):
         return welcome(request)
-    now = time.time()
-    fails[:] = [t for t in fails if now - t < 600]
-    if len(fails) >= 8:
-        codes.clear()
-        return JSONResponse({'error': 'wait'}, status_code=429)
     try:
         k = str((await request.json()).get('k', '')).strip()
-    except ValueError:
+    except (ValueError, AttributeError):
         k = ''
+    if same(k, TOKEN):
+        return welcome(request)
+    now = time.time()
+    if now < lock['until']:
+        return JSONResponse({'error': 'wait', 'minutes': max(1, round((lock['until'] - now) / 60))}, status_code=429)
     for c in [c for c, until in codes.items() if until < now]:
         codes.pop(c)
-    ok = hmac.compare_digest(k, TOKEN) or (len(k) == 6 and codes.pop(k, None) is not None)
+    ok = (len(PIN) >= 4 and same(k, PIN)) or (len(k) == 6 and codes.pop(k, None) is not None)
     if not ok:
-        fails.append(now)
+        lock['strikes'] += 1
+        if lock['strikes'] >= 5:
+            lock['until'] = now + min(86400, 900 * 2 ** (lock['strikes'] - 5))
+            codes.clear()
         await asyncio.sleep(0.8)
         return JSONResponse({'error': 'pair'}, status_code=401)
+    lock['strikes'] = 0
     return welcome(request)
 
 
@@ -326,7 +402,32 @@ async def code(request):
 
 
 async def state(request):
-    return JSONResponse({'jobs': all_jobs(), 'busy': running['id'], 'waiting': queue.qsize()}, headers={'Cache-Control': 'no-store'})
+    return JSONResponse({'jobs': all_jobs(), 'busy': running['id'], 'waiting': queue.qsize(), 'push': VAPID['public'] if VAPID else None},
+                        headers={'Cache-Control': 'no-store'})
+
+
+async def push_on(request):
+    try:
+        sub = (await request.json()).get('sub') or {}
+        endpoint, keys = str(sub.get('endpoint', '')), sub.get('keys') or {}
+        where = urlsplit(endpoint).hostname or ''
+        p256dh, auth = str(keys.get('p256dh', '')), str(keys.get('auth', ''))
+    except (ValueError, AttributeError):
+        return JSONResponse({'error': 'bad'}, status_code=400)
+    known = any(where == h or (h.startswith('.') and where.endswith(h)) for h in PUSH_HOSTS)
+    if not (VAPID and known and endpoint.startswith('https://') and len(endpoint) < 1000 and 20 < len(p256dh) < 200 and 10 < len(auth) < 100):
+        return JSONResponse({'error': 'bad'}, status_code=400)
+    keep_subs([s for s in subs() if s['endpoint'] != endpoint] + [{'endpoint': endpoint, 'keys': {'p256dh': p256dh, 'auth': auth}}])
+    return JSONResponse({'ok': True})
+
+
+async def push_off(request):
+    try:
+        endpoint = str((await request.json()).get('endpoint', ''))
+    except (ValueError, AttributeError):
+        endpoint = ''
+    keep_subs([s for s in subs() if s['endpoint'] != endpoint])
+    return JSONResponse({'ok': True})
 
 
 async def create(request):
@@ -446,6 +547,8 @@ app = Starlette(routes=[
     Route('/api/pair', pair, methods=['POST']),
     Route('/api/code', guard(code), methods=['POST']),
     Route('/api/state', guard(state)),
+    Route('/api/push', guard(push_on), methods=['POST']),
+    Route('/api/push', guard(push_off), methods=['DELETE']),
     Route('/api/jobs', guard(create), methods=['POST']),
     Route('/api/jobs/{id}/recut', guard(recut), methods=['POST']),
     Route('/api/jobs/{id}/retry', guard(retry), methods=['POST']),

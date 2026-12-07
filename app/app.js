@@ -37,13 +37,16 @@ const I = {
   look: svg('<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 010 16z" fill="currentColor"/>'),
   clip: svg('<path d="M8 5v14l11-7z"/>'),
   retry: svg('<path d="M4 12a8 8 0 1 1 2.6 5.9M4 19v-5h5"/>'),
+  bell: svg('<path d="M6 16.5V11a6 6 0 0 1 12 0v5.5l1.6 2H4.4z"/><path d="M10 20.5a2.1 2.1 0 0 0 4 0"/>'),
 };
+const PUSH = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const IOS_TAB = /iPhone|iPad|iPod/.test(navigator.userAgent) && !navigator.standalone;
 
 const S = {
   jobs: [], busy: null, online: true, paired: null,
   v: VARIANTS[localStorage.dcVariant] ? localStorage.dcVariant : 'A',
   accent: ACCENTS[localStorage.dcAccent] ? localStorage.dcAccent : 'amber',
-  sel: null, ver: null, look: false, armed: null, sending: null, saving: null, device: '', sig: '',
+  sel: null, ver: null, look: false, armed: null, sending: null, saving: null, device: '', sig: '', push: 'none', pushKey: null,
   draft: {prompt: '', mode: 'edit', song: '', files: []},
   feedback: {},
 };
@@ -71,9 +74,10 @@ async function api(path, opts = {}) {
 async function pair(k) {
   try {
     const res = await fetch('/api/pair', {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({k})});
-    return res.status;
+    const wait = res.status === 429 ? (await res.json().catch(() => ({}))).minutes || 15 : 0;
+    return {st: res.status, wait};
   } catch (e) {
-    return 0;
+    return {st: 0, wait: 0};
   }
 }
 
@@ -83,6 +87,10 @@ async function tick() {
   try {
     const st = await api('/api/state');
     const first = S.paired !== true;
+    if (S.pushKey !== (st.push || '')) {
+      S.pushKey = st.push || '';
+      pushInit();
+    }
     S.jobs = st.jobs;
     S.busy = st.busy;
     S.online = true;
@@ -108,6 +116,56 @@ function statusHTML() {
   return `<span class="dot on"></span><span class="st-name">${esc(name(j))}</span><span class="st-stage">${esc(stageText(j))} · ${pct(j)}%</span>${more > 0 ? `<span class="st-more">+${more}</span>` : ''}`;
 }
 
+function bellHTML() {
+  if (!S.pushKey || (!PUSH && !IOS_TAB)) return '';
+  const on = S.push === 'on';
+  return `<button class="icon bell ${on ? 'on' : ''}" data-act="push" title="${on ? 'Powiadomienia włączone' : 'Powiadom, gdy film będzie gotowy'}">${I.bell}</button>`;
+}
+
+function paintBell() {
+  const el = $('#bell');
+  if (el) el.innerHTML = bellHTML();
+}
+
+let toastTimer = 0;
+function toast(text) {
+  let el = $('#toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'toast';
+    document.body.append(el);
+  }
+  el.textContent = text;
+  void el.offsetWidth;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 4600);
+}
+
+const keyBytes = k => Uint8Array.from(atob(k.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+
+async function pushInit() {
+  if (!PUSH || !S.pushKey) {
+    paintBell();
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.register('sw.js');
+    const sub = await reg.pushManager.getSubscription();
+    const mine = sub && sub.options && sub.options.applicationServerKey;
+    const stale = mine && btoa(String.fromCharCode(...new Uint8Array(mine))) !== btoa(String.fromCharCode(...keyBytes(S.pushKey)));
+    if (sub && stale) await sub.unsubscribe();
+    if (Notification.permission === 'denied') S.push = 'denied';
+    else if (sub && !stale && Notification.permission === 'granted') {
+      S.push = 'on';
+      api('/api/push', {method: 'POST', body: JSON.stringify({sub: sub.toJSON()})}).catch(() => {});
+    } else S.push = 'off';
+  } catch (e) {
+    S.push = 'none';
+  }
+  paintBell();
+}
+
 function lookHTML() {
   return `<div class="look ${S.look ? 'open' : ''}">
     <button class="icon" data-act="look" title="Wygląd">${I.look}</button>
@@ -130,7 +188,7 @@ function saveLabel(key) {
 }
 
 function topHTML() {
-  return `<header class="top"><div class="word">dropcut</div><div class="status" id="status">${statusHTML()}</div>${lookHTML()}</header>`;
+  return `<header class="top"><div class="word">dropcut</div><div class="status" id="status">${statusHTML()}</div><span id="bell">${bellHTML()}</span>${lookHTML()}</header>`;
 }
 
 function modeHTML(kind) {
@@ -293,8 +351,8 @@ function layoutC() {
 
 function pairHTML() {
   return `<main class="pair in"><div class="word">dropcut</div><h1>Połącz ze studiem</h1>
-    <p>Wpisz kod. Dostaniesz go na urządzeniu, które jest już połączone: ikona wyglądu, potem „Dodaj urządzenie”.</p>
-    <input id="code" placeholder="Kod" inputmode="numeric" autocomplete="one-time-code" autocapitalize="off" spellcheck="false">
+    <p>Wpisz swój kod. To urządzenie zostanie zapamiętane.</p>
+    <input id="code" placeholder="Kod" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false">
     <button class="btn primary" data-act="pair"><span>Połącz</span></button><p class="fail" id="pairmsg"></p></main>`;
 }
 
@@ -548,11 +606,46 @@ const acts = {
     render();
   },
   async pair() {
-    const st = await pair($('#code').value.replace(/\s+/g, ''));
+    const {st, wait} = await pair($('#code').value.replace(/\s+/g, ''));
     if (st === 200) {
       S.paired = null;
       tick();
-    } else $('#pairmsg').textContent = st === 429 ? 'Za dużo prób. Spróbuj za 10 minut.' : st === 401 ? 'Ten kod nie pasuje.' : 'Studio nie odpowiada.';
+    } else $('#pairmsg').textContent = st === 429 ? `Za dużo prób. Spróbuj za ${wait > 90 ? `${Math.round(wait / 60)} godz.` : `${wait} min.`}` : st === 401 ? 'Ten kod nie pasuje.' : 'Studio nie odpowiada.';
+  },
+  async push() {
+    if (!PUSH) {
+      toast(IOS_TAB ? 'Dodaj Dropcut do ekranu początkowego: Udostępnij, potem „Do ekranu początkowego”. W tej apce włączysz powiadomienia.' : 'Ta przeglądarka nie obsługuje powiadomień.');
+      return;
+    }
+    if (S.push === 'on') {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        api('/api/push', {method: 'DELETE', body: JSON.stringify({endpoint: sub.endpoint})}).catch(() => {});
+        await sub.unsubscribe().catch(() => {});
+      }
+      S.push = 'off';
+      paintBell();
+      toast('Powiadomienia wyłączone.');
+      return;
+    }
+    const perm = Notification.permission === 'granted' ? 'granted' : await Notification.requestPermission();
+    if (perm !== 'granted') {
+      S.push = perm === 'denied' ? 'denied' : 'off';
+      paintBell();
+      if (perm === 'denied') toast('Powiadomienia są zablokowane w ustawieniach przeglądarki.');
+      return;
+    }
+    try {
+      const reg = await navigator.serviceWorker.ready;
+      const sub = await reg.pushManager.subscribe({userVisibleOnly: true, applicationServerKey: keyBytes(S.pushKey)});
+      await api('/api/push', {method: 'POST', body: JSON.stringify({sub: sub.toJSON()})});
+      S.push = 'on';
+      toast('Dam znać, gdy film będzie gotowy.');
+    } catch (e) {
+      toast('Nie udało się włączyć powiadomień.');
+    }
+    paintBell();
   },
   async device() {
     try {
@@ -654,7 +747,23 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) tick();
 });
 
+function showJob(id) {
+  S.sel = id;
+  S.ver = null;
+  S.sig = '';
+  tick().then(render);
+}
+
+if (PUSH) navigator.serviceWorker.addEventListener('message', e => {
+  if (e.data && e.data.open) showJob(e.data.open);
+});
+
 async function fromLink() {
+  const j = location.hash.match(/j=([a-z0-9-]+)/);
+  if (j) {
+    S.sel = j[1];
+    history.replaceState(null, '', location.pathname);
+  }
   const m = location.hash.match(/k=([\w-]+)/);
   if (!m) return false;
   history.replaceState(null, '', location.pathname);

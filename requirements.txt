@@ -4,6 +4,7 @@ scipy
 opencv-python-headless
 pillow
 pillow-heif
+pywebpush
 starlette
 uvicorn
 websockets
